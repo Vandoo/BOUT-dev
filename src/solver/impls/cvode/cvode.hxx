@@ -99,6 +99,10 @@ public:
   void jac(BoutReal t, N_Vector y, N_Vector v, N_Vector Jv);
 
 private:
+  /// Collective: true on every rank if any rank holds a non-finite value in the
+  /// evolving fields' F_var (ddt / Krylov vector). Offending ranks log where.
+  bool anyNonFinite(BoutReal t, const char* what);
+
 #if BOUT_HAS_PETSC
   /// PETSc callback for the CVODE system function ``x - gamma * rhs(t, x)``.
   static PetscErrorCode petscFormFunction(void* dummy, Vec x, Vec f, void* ctx);
@@ -123,6 +127,9 @@ private:
   BoutReal hcur; //< Current internal timestep
 
   bool diagnose{false}; //< Output additional diagnostics
+  /// Turn a non-finite RHS or preconditioner vector into a recoverable failure
+  bool nonfinite_check{true};
+  long int nonfinite_failures{0}; ///< Number of recoverable non-finite failures
 
   N_Vector uvec{nullptr};   //< Values
   void* cvode_mem{nullptr}; //< CVODE internal memory block

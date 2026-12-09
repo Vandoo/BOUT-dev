@@ -25,6 +25,7 @@
  **************************************************************************/
 
 #include "bout/build_defines.hxx"
+#include <cmath>
 #include <cstddef>
 
 #include "cvode.hxx"
@@ -46,6 +47,7 @@
 #include "bout/msg_stack.hxx"
 #include "bout/options.hxx"
 #include "bout/output.hxx"
+#include "bout/output_bout_types.hxx"
 #include "bout/petsc_preconditioner.hxx"
 #include "bout/petsclib.hxx"
 #include "bout/region.hxx"
@@ -95,6 +97,13 @@ CvodeSolver::CvodeSolver(Options* opts)
     : Solver(opts), diagnose((*options)["diagnose"]
                                  .doc("Print solver diagnostic information?")
                                  .withDefault(false)),
+      nonfinite_check(
+          (*options)["cvode_nonfinite_check"]
+              .doc("Check the RHS output and the preconditioner input and output "
+                   "for non-finite values (collective). If any rank finds one, "
+                   "every rank returns a recoverable failure to CVODE, which cuts "
+                   "the step and retries. 3D fields only.")
+              .withDefault(true)),
       adams_moulton(
           (*options)["adams_moulton"]
               .doc("Use Adams Moulton implicit multistep. Otherwise BDF method.")
@@ -893,9 +902,47 @@ void CvodeSolver::rhs(BoutReal t, N_Vector u, N_Vector du, bool linear) {
   // Call RHS function
   run_rhs(t, linear);
 
+  if (nonfinite_check and anyNonFinite(t, "rhs ddt")) {
+    throw BoutRhsFail("Non-finite RHS at t = {}", t);
+  }
+
   // Save derivatives to dudata
   backend.copy_state_to_vector(u);
   backend.copy_deriv_to_vector(du);
+}
+
+bool CvodeSolver::anyNonFinite(BoutReal t, const char* what) {
+  auto* mesh = bout::globals::mesh;
+  const std::size_t nf = f3d.size();
+  std::vector<int> local(nf, 0), global(nf, 0);
+  for (std::size_t f = 0; f < nf; ++f) {
+    const Field3D& v = *f3d[f].F_var;
+    BOUT_FOR_SERIAL(i, mesh->getRegion3D("RGN_NOBNDRY")) {
+      if (!std::isfinite(v[i])) {
+        if (local[f] == 0) {
+          output_warn.write("CVODE_NONFINITE {} t={:.12e} field {} first at {} = {}\n",
+                            what, t, f3d[f].name, i, v[i]);
+        }
+        ++local[f];
+      }
+    }
+  }
+  bout::globals::mpi->MPI_Allreduce(local.data(), global.data(), static_cast<int>(nf),
+                                    MPI_INT, MPI_SUM, BoutComm::get());
+  std::string fields;
+  for (std::size_t f = 0; f < nf; ++f) {
+    if (global[f] > 0) {
+      fields += fmt::format(" {}:{}", f3d[f].name, global[f]);
+    }
+  }
+  if (fields.empty()) {
+    return false;
+  }
+  ++nonfinite_failures;
+  output_warn.write("CVODE_NONFINITE {} t={:.12e} failure #{} -> recoverable; "
+                    "non-finite cells per field:{}\n",
+                    what, t, nonfinite_failures, fields);
+  return true;
 }
 
 void CvodeSolver::rhs(BoutReal t, BoutReal* u, BoutReal* du, bool linear) {
@@ -938,7 +985,13 @@ void CvodeSolver::pre(BoutReal t, BoutReal gamma, BoutReal delta, N_Vector u,
   // Load vector to be inverted into F_vars
   backend.copy_deriv_from_vector(rvec);
 
+  if (nonfinite_check and anyNonFinite(t, "precon input r")) {
+    throw BoutRhsFail("Non-finite preconditioner input at t = {}", t);
+  }
   runPreconditioner(t, gamma, delta);
+  if (nonfinite_check and anyNonFinite(t, "precon output z")) {
+    throw BoutRhsFail("Non-finite preconditioner output at t = {}", t);
+  }
 
   // Save the solution from F_vars
   backend.copy_state_to_vector(u);
@@ -1015,8 +1068,13 @@ int cvode_pre(BoutReal t, N_Vector yy, N_Vector UNUSED(yp), N_Vector rvec, N_Vec
               BoutReal gamma, BoutReal delta, int UNUSED(lr), void* user_data) {
   auto* s = static_cast<CvodeSolver*>(user_data);
 
-  // Calculate residuals
-  s->pre(t, gamma, delta, yy, rvec, zvec);
+  // Calculate residuals. BoutRhsFail (e.g. a non-finite vector, thrown
+  // collectively) is a recoverable failure: CVODE cuts the step and retries
+  try {
+    s->pre(t, gamma, delta, yy, rvec, zvec);
+  } catch (BoutRhsFail& error) {
+    return 1;
+  }
 
   return 0;
 }
